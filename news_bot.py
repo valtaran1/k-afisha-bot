@@ -13,7 +13,9 @@
 Популярные события публикуются сразу, в первую очередь.
 """
 
+import base64
 import hashlib
+import hmac
 import html
 import json
 import math
@@ -1832,6 +1834,7 @@ def run_events(st):
                       "posted": now_kst().isoformat(timespec="seconds")})
         except Exception as e:
             log("  сайт: событие не сохранено:", str(e)[:200])
+        tiktok_enqueue(st, mid, title, sent_text, img_url or "", str(data.get("city_ru", "")).strip())
         save_state(st)
         log("  ✅ опубликовано" + (" (🔥 популярное)" if is_hot else ""))
     log(f"Готово: опубликовано {posted + hot} (популярных {hot}), проверено ИИ {checked}")
@@ -2170,11 +2173,71 @@ def build_site(st):
                      f"User-agent: *\nAllow: /\nSitemap: {SITE_URL}/sitemap.xml\n")
     write_if_changed(os.path.join(SITE_DIR, ".nojekyll"), "")
     write_if_changed(os.path.join(SITE_DIR, f"{INDEXNOW_KEY}.txt"), INDEXNOW_KEY)
+    write_service_pages(st)
     log(f"Сайт обновлён: событий {len(events)} (ближайших {len(upcoming)})")
     try:
         indexnow_ping(st, urls)
     except Exception as e:
         log("IndexNow: не удалось:", str(e)[:200])
+
+
+PRIVACY_HTML = """<h2>Политика конфиденциальности / Privacy Policy</h2>
+<p>К-Афиша — некоммерческий проект: Telegram-канал @k_afiisha, сайт k-afisha.github.io и связанные
+аккаунты в соцсетях публикуют анонсы мероприятий в Корее на русском языке.</p>
+<p>Сайт не собирает персональные данные посетителей, не использует cookies, формы и счётчики.</p>
+<p>Для публикации анонсов в TikTok владелец проекта один раз разрешает приложению «K-Afisha» доступ к
+<b>своему собственному</b> аккаунту TikTok. Приложение получает только данные, нужные для публикации:
+идентификатор аккаунта, базовые сведения профиля и ключи доступа. Ключи хранятся в зашифрованном виде и
+используются только для публикации анонсов от имени владельца. Данные других пользователей TikTok
+приложение не запрашивает, не хранит и никому не передаёт.</p>
+<p>Отозвать доступ можно в любой момент в настройках TikTok (Настройки → Безопасность → Приложения).
+По вопросам — через Telegram-канал @k_afiisha.</p>
+<hr>
+<p>K-Afisha is a non-commercial project that publishes announcements of events in Korea in Russian
+(Telegram channel @k_afiisha, website k-afisha.github.io and related social accounts). The website collects
+no personal data and uses no cookies or analytics. The TikTok app "K-Afisha" is used only by the project owner
+to post announcements to the owner's own TikTok account; it receives only the account ID, basic profile info
+and access tokens, which are stored encrypted and used solely for posting. No data of other users is requested,
+stored or shared. Access can be revoked at any time in TikTok settings. Contact: Telegram @k_afiisha.</p>"""
+
+TERMS_HTML = """<h2>Условия использования / Terms of Service</h2>
+<p>Материалы К-Афиши — информационные анонсы мероприятий в Корее. Даты, цены и условия могут измениться:
+перед покупкой билетов проверяйте их на официальной странице организатора, ссылка на которую дана в каждом анонсе.
+Афиши принадлежат организаторам мероприятий и публикуются в исходном виде для анонса.</p>
+<p>Проект не продаёт билеты и не отвечает за действия организаторов и билетных сервисов.
+Приложение «K-Afisha» для TikTok используется только владельцем проекта для публикации анонсов в собственный
+аккаунт.</p>
+<hr>
+<p>K-Afisha provides informational announcements of events in Korea. Dates, prices and conditions may change;
+always check the official organizer page linked in each announcement before buying tickets. Event posters belong
+to their organizers and are shown unchanged for announcement purposes. The project does not sell tickets and is
+not responsible for organizers or ticketing services. The TikTok app "K-Afisha" is used only by the project owner
+to publish announcements to the owner's own account. Contact: Telegram @k_afiisha.</p>"""
+
+TIKTOK_CALLBACK_HTML = """<h2>Подключение TikTok</h2>
+<p id="msg">Нет кода. Эта страница открывается после разрешения доступа в TikTok.</p>
+<p><code id="code" style="word-break:break-all;font-size:15px"></code></p>
+<script>
+var p=new URLSearchParams(location.search),c=p.get('code'),e=p.get('error');
+if(c){document.getElementById('msg').textContent='Готово! Скопируйте код ниже и запустите бота с режимом tiktok-code:КОД (код действует несколько минут).';
+document.getElementById('code').textContent='tiktok-code:'+c;}
+else if(e){document.getElementById('msg').textContent='TikTok вернул ошибку: '+e+' '+(p.get('error_description')||'');}
+</script>"""
+
+
+def write_service_pages(st):
+    """Служебные страницы для TikTok и список афиш, копии которых сайт готовит для TikTok."""
+    write_if_changed(os.path.join(SITE_DIR, "privacy.html"),
+                     page("Политика конфиденциальности — К-Афиша", "Политика конфиденциальности К-Афиши",
+                          SITE_URL + "/privacy.html", PRIVACY_HTML))
+    write_if_changed(os.path.join(SITE_DIR, "terms.html"),
+                     page("Условия использования — К-Афиша", "Условия использования К-Афиши",
+                          SITE_URL + "/terms.html", TERMS_HTML))
+    write_if_changed(os.path.join(SITE_DIR, "tiktok", "index.html"),
+                     page("Подключение TikTok — К-Афиша", "Служебная страница", TIKTOK_REDIRECT,
+                          TIKTOK_CALLBACK_HTML, extra_head="<meta name=\"robots\" content=\"noindex\">"))
+    q = [{"mid": x["mid"], "img": x["img"]} for x in st.get("tiktok", {}).get("queue", []) if x.get("img")]
+    write_if_changed(os.path.join(SITE_DIR, "tiktok.json"), json.dumps(q, ensure_ascii=False) + "\n")
 
 
 # IndexNow: сообщаем Яндексу, Bing и др. о новых страницах сайта (ключ публичный — это не секрет)
@@ -2222,6 +2285,272 @@ def indexnow_ping(st, urls):
         log(f"IndexNow: ответ {code} — повторю в следующий запуск")
 
 
+# ---------- TikTok: каждая афиша из канала — фото-постом в TikTok ----------
+# Картинку TikTok забирает только с подтверждённого сайта: бот пишет список в docs/tiktok.json,
+# сайт (k-afisha/k-afisha.github.io → deploy.yml + tt_images.py) кладёт копию афиши в /tt/<номер>.jpg
+# (JPEG, не больше 1080p — требование TikTok). Когда картинка открывается — бот публикует.
+TIKTOK_CLIENT_KEY = os.environ.get("TIKTOK_CLIENT_KEY", "")
+TIKTOK_CLIENT_SECRET = os.environ.get("TIKTOK_CLIENT_SECRET", "")
+TIKTOK_REDIRECT = SITE_URL + "/tiktok/"
+TIKTOK_SCOPES = "user.info.basic,video.publish,video.upload"
+TIKTOK_PER_RUN = 2           # постов в TikTok за запуск (лимит API — 6 запросов в минуту)
+TIKTOK_QUEUE_DAYS = 4        # афиши старше — в TikTok уже не отправляем
+TIKTOK_DRAFT_DAYS = 7        # если прямая публикация запрещена (приложение без аудита) — столько дней черновики
+TIKTOK_MUSIC = True          # TikTok сам подбирает музыку к фото (сильно помогает охватам)
+TIKTOK_TAGS = "#корея #южнаякорея #русскиевкорее #афиша #кафиша"
+TIKTOK_API = "https://open.tiktokapis.com/v2/"
+
+
+def tiktok_on():
+    return bool(TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET)
+
+
+def _tt_key():
+    return hashlib.sha256(("k-afisha-tiktok|" + TIKTOK_CLIENT_SECRET).encode()).digest()
+
+
+def _tt_stream(key, nonce, n):
+    out, i = b"", 0
+    while len(out) < n:
+        out += hmac.new(key, nonce + i.to_bytes(4, "big"), hashlib.sha256).digest()
+        i += 1
+    return out[:n]
+
+
+def tt_seal(obj):
+    """Ключи TikTok хранятся в публичном seen.json только в зашифрованном виде
+    (ключ шифра выводится из секрета TIKTOK_CLIENT_SECRET, которого в репозитории нет)."""
+    key, nonce = _tt_key(), os.urandom(16)
+    data = json.dumps(obj).encode()
+    ct = bytes(a ^ b for a, b in zip(data, _tt_stream(key, nonce, len(data))))
+    tag = hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.b64encode(nonce + tag + ct).decode()
+
+
+def tt_unseal(s):
+    try:
+        raw = base64.b64decode(s or "")
+        nonce, tag, ct = raw[:16], raw[16:32], raw[32:]
+        key = _tt_key()
+        if len(raw) < 33 or not hmac.compare_digest(tag, hmac.new(key, nonce + ct, hashlib.sha256).digest()[:16]):
+            return None
+        return json.loads(bytes(a ^ b for a, b in zip(ct, _tt_stream(key, nonce, len(ct)))).decode())
+    except Exception:
+        return None
+
+
+def _tt_call(path, payload=None, token=None, form=None):
+    """Запрос к API TikTok. Возвращает ответ (dict) и при ошибках HTTP — тело ошибки."""
+    if form is not None:
+        body, ctype = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+    else:
+        body, ctype = json.dumps(payload or {}).encode(), "application/json; charset=UTF-8"
+    h = {"Content-Type": ctype}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(TIKTOK_API + path, data=body, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode() or "{}")
+        except ValueError:
+            return {"error": {"code": f"http_{e.code}", "message": ""}}
+
+
+def _tt_err(res):
+    err = res.get("error")
+    if isinstance(err, dict):
+        return err.get("code", ""), err.get("message", "")
+    return (err or ""), res.get("error_description", "")
+
+
+def tt_auth_url():
+    return ("https://www.tiktok.com/v2/auth/authorize/?" + urllib.parse.urlencode(
+        {"client_key": TIKTOK_CLIENT_KEY, "scope": TIKTOK_SCOPES, "response_type": "code",
+         "redirect_uri": TIKTOK_REDIRECT, "state": "kafisha"}))
+
+
+def _tt_store(st, res):
+    now = time.time()
+    st.setdefault("tiktok", {})["auth"] = tt_seal({
+        "access": res["access_token"], "access_exp": now + int(res.get("expires_in", 7200)),
+        "refresh": res["refresh_token"], "refresh_exp": now + int(res.get("refresh_expires_in", 0)),
+        "open_id": res.get("open_id", ""), "scope": res.get("scope", "")})
+    st["tiktok"]["warned"] = False
+    save_state(st)        # токен при продлении меняется — сохраняем сразу
+
+
+def tt_exchange(st, code):
+    res = _tt_call("oauth/token/", form={
+        "client_key": TIKTOK_CLIENT_KEY, "client_secret": TIKTOK_CLIENT_SECRET,
+        "code": urllib.parse.unquote(code.strip()), "grant_type": "authorization_code",
+        "redirect_uri": TIKTOK_REDIRECT})
+    if not res.get("access_token"):
+        log("TikTok: вход не удался:", _tt_err(res))
+        return False
+    _tt_store(st, res)
+    log(f"TikTok: аккаунт подключён, разрешения: {res.get('scope', '')}")
+    return True
+
+
+def tt_token(st):
+    """Действующий ключ доступа (живёт 2 часа); при необходимости продлевает."""
+    a = tt_unseal(st.get("tiktok", {}).get("auth"))
+    if not a:
+        return None
+    if a.get("access_exp", 0) - 300 > time.time():
+        return a["access"]
+    res = _tt_call("oauth/token/", form={
+        "client_key": TIKTOK_CLIENT_KEY, "client_secret": TIKTOK_CLIENT_SECRET,
+        "grant_type": "refresh_token", "refresh_token": a["refresh"]})
+    if res.get("access_token"):
+        _tt_store(st, res)
+        return res["access_token"]
+    code, msg = _tt_err(res)
+    log("TikTok: ключ не продлился:", code, msg[:150])
+    if code in ("invalid_grant", "invalid_request", "access_token_invalid"):
+        st["tiktok"]["auth"] = None          # нужно заново войти в TikTok
+        tt_warn_owner(st, "TikTok отключился: нужно заново разрешить боту доступ к аккаунту.")
+    return None
+
+
+def tt_warn_owner(st, text):
+    t = st.setdefault("tiktok", {})
+    if t.get("warned"):
+        return
+    try:
+        tg("sendMessage", {"chat_id": owner_id(), "text": "⚠️ " + text})
+        t["warned"] = True
+    except Exception as e:
+        log("TikTok: владельцу не сообщить:", str(e)[:150])
+
+
+def tiktok_enqueue(st, mid, title, text, img, city):
+    if not tiktok_on() or not mid or not img:
+        return
+    q = st.setdefault("tiktok", {}).setdefault("queue", [])
+    if any(x["mid"] == mid for x in q):
+        return
+    q.append({"mid": mid, "title": title, "text": text, "img": img, "city": city,
+              "at": now_kst().isoformat(timespec="seconds")})
+
+
+def tiktok_caption(item):
+    """Заголовок (≤90) и описание (≤4000) поста TikTok из текста поста Telegram: без ссылок
+    (в TikTok они не кликаются), без подсказки про навигатор и черты; в конце — куда идти за билетами."""
+    keep = []
+    for l in strip_tags((item.get("text") or "").replace("\n", "<br>")).splitlines():
+        s = l.strip()
+        if not s or s.startswith(("🧭", "🔗")) or SEPARATOR in s or s == strip_tags(FINISHED_MARK):
+            continue
+        keep.append(s)
+    tags = keep.pop() if keep and keep[-1].startswith("#") else ""
+    city = item.get("city", "")
+    title = short_title(strip_tags(item.get("title", "")))
+    title = (f"{city}: {title}" if city and city not in title else title)
+    if tg_len(title) > 90:
+        title = title[:86] + "…"
+    extra = " ".join(t for t in TIKTOK_TAGS.split() if t not in tags.split())
+    desc = ("\n".join(keep) + "\n\n🎟 Билеты, точный адрес и все события в Корее — в Telegram-канале "
+            "@k_afiisha (ссылка в профиле)\n\n" + (tags + " " + extra).strip())
+    return title, desc[:3900]
+
+
+def tiktok_image_url(mid):
+    return f"{SITE_URL}/tt/{mid}.jpg"
+
+
+def _tt_image_ready(url):
+    try:
+        raw, _, final = http(url, timeout=15, max_bytes=50_000)
+        return raw[:2] == b"\xff\xd8" and final.rstrip("/") == url.rstrip("/")
+    except Exception:
+        return False
+
+
+def run_tiktok(st):
+    if not tiktok_on():
+        return
+    t = st.setdefault("tiktok", {})
+    q = t.setdefault("queue", [])
+    now = now_kst()
+    cutoff = now - timedelta(days=TIKTOK_QUEUE_DAYS)
+    before = len(q)
+    q[:] = [x for x in q if (parse_dt(x.get("at")) or now) >= cutoff and x.get("tries", 0) < 3]
+    if len(q) < before:
+        log(f"TikTok: из очереди убрано устаревших: {before - len(q)}")
+    if not q:
+        return
+    if not t.get("auth"):
+        log(f"TikTok: аккаунт не подключён (режим tiktok-auth), в очереди {len(q)}")
+        return
+    pause = parse_dt(t.get("pause_until"))
+    if pause and pause > now:
+        log(f"TikTok: пауза до {t['pause_until']}, в очереди {len(q)}")
+        return
+    ready = [x for x in q if _tt_image_ready(tiktok_image_url(x["mid"]))][:TIKTOK_PER_RUN]
+    if not ready:
+        log(f"TikTok: в очереди {len(q)}, картинки ещё не на сайте")
+        return
+    token = tt_token(st)
+    if not token:
+        return
+    info = _tt_call("post/publish/creator_info/query/", {}, token=token)
+    code, msg = _tt_err(info)
+    if code not in ("", "ok"):
+        log("TikTok: аккаунт сейчас не может публиковать:", code, msg[:150])
+        if code == "access_token_invalid":
+            a = tt_unseal(t.get("auth")) or {}
+            if a:
+                a["access_exp"] = 0
+                t["auth"] = tt_seal(a)
+        return
+    options = (info.get("data") or {}).get("privacy_level_options") or []
+    privacy = "PUBLIC_TO_EVERYONE" if "PUBLIC_TO_EVERYONE" in options else (options[0] if options else "SELF_ONLY")
+    for n, item in enumerate(ready):
+        if n:
+            time.sleep(12)
+        title, desc = tiktok_caption(item)
+        drafts = (parse_dt(t.get("drafts_until")) or now) > now
+        for attempt in range(2):
+            mode = "MEDIA_UPLOAD" if drafts else "DIRECT_POST"
+            post_info = {"title": title, "description": desc}
+            if mode == "DIRECT_POST":
+                post_info.update({"privacy_level": privacy, "disable_comment": False,
+                                  "auto_add_music": TIKTOK_MUSIC})
+            res = _tt_call("post/publish/content/init/", {
+                "media_type": "PHOTO", "post_mode": mode, "post_info": post_info,
+                "source_info": {"source": "PULL_FROM_URL", "photo_cover_index": 0,
+                                "photo_images": [tiktok_image_url(item["mid"])]}}, token=token)
+            code, msg = _tt_err(res)
+            if code == "unaudited_client_can_only_post_to_private_accounts" and not drafts:
+                log("TikTok: приложение ещё без аудита — прямые посты запрещены, отправляю в черновики")
+                t["drafts_until"] = (now + timedelta(days=TIKTOK_DRAFT_DAYS)).isoformat(timespec="seconds")
+                drafts = True
+                continue
+            break
+        if code in ("", "ok"):
+            q.remove(item)
+            t.setdefault("sent", []).append({"mid": item["mid"], "at": now.isoformat(timespec="seconds"),
+                                             "mode": mode, "id": (res.get("data") or {}).get("publish_id", "")})
+            del t["sent"][:-300]
+            log(f"TikTok: {'черновик отправлен' if mode == 'MEDIA_UPLOAD' else 'опубликовано'} — "
+                f"пост {item['mid']} «{title[:50]}»")
+            continue
+        log(f"TikTok: пост {item['mid']} не отправлен: {code} {msg[:150]}")
+        if code in ("spam_risk_too_many_posts", "spam_risk_too_many_pending_share", "reached_active_user_cap",
+                    "url_ownership_unverified", "spam_risk_user_banned_from_posting"):
+            t["pause_until"] = (now + timedelta(hours=6)).isoformat(timespec="seconds")
+            if code == "url_ownership_unverified":
+                tt_warn_owner(st, "TikTok: сайт k-afisha.github.io не подтверждён в приложении TikTok.")
+            break
+        if code in ("rate_limit_exceeded", "internal_error", "access_token_invalid") or code.startswith("http_5"):
+            break
+        item["tries"] = item.get("tries", 0) + 1
+
+
 def main():
     global _ST
     st = load_state()
@@ -2244,6 +2573,14 @@ def main():
                         ("예스24 라이브홀", "Сеул"), ("블루스퀘어 신한카드홀", "Сеул"),
                         ("드림씨어터", "Пусан"), ("성신여대 운정그린캠퍼스 대강당", "Сеул")):
             log(f"{v} ({city}) → {kakao_lookup(v, SIDO_RU.get(city))}")
+    elif MODE == "tiktok-auth":                 # ссылка, по которой владелец разрешает боту доступ к TikTok
+        log("TikTok: откройте ссылку и разрешите доступ:\n" + tt_auth_url() if tiktok_on()
+            else "TikTok: нет секретов TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET")
+    elif MODE.startswith("tiktok-code:"):       # код со страницы k-afisha.github.io/tiktok/
+        if tiktok_on():
+            tt_exchange(st, MODE.split(":", 1)[1])
+    elif MODE == "tiktok":                      # только очередь TikTok, без поиска событий
+        run_tiktok(st)
     else:
         for name, fn in (("Пометка завершившихся", mark_finished), ("Напоминания о продажах", remind_sales),
                          ("Подборка недели", weekly_digest), ("Подписчики", track_subscribers),
@@ -2258,6 +2595,10 @@ def main():
             build_site(st)
         except Exception as e:
             log("Сайт не обновлён:", str(e)[:200])
+        try:
+            run_tiktok(st)
+        except Exception as e:
+            log("TikTok: ошибка:", str(e)[:200])
     save_state(st)
 
 
