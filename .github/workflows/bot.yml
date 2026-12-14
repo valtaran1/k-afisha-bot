@@ -7,7 +7,7 @@ on:
   workflow_dispatch:          # кнопка "Run workflow" для ручного запуска
     inputs:
       mode:
-        description: "events — афиши, seasonal — сезонный обзор"
+        description: "events — афиши, seasonal — сезонный обзор, tiktok-auth / tiktok-code:КОД — подключение TikTok"
         default: "events"
 
 permissions:
@@ -36,6 +36,8 @@ jobs:
           CHANNEL: "@k_afiisha"
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           KAKAO_REST_KEY: ${{ secrets.KAKAO_REST_KEY }}   # поиск точного адреса площадки (Kakao Map)
+          TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}         # приложение K-Afisha в TikTok for Developers
+          TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
           MODE: ${{ github.event.schedule == '7 1 * * 1' && 'seasonal' || inputs.mode || 'events' }}
           PYTHONUNBUFFERED: "1"
           PAUSE_BETWEEN_POSTS: "60"
