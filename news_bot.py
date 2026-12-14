@@ -2289,8 +2289,8 @@ def indexnow_ping(st, urls):
 # Картинку TikTok забирает только с подтверждённого сайта: бот пишет список в docs/tiktok.json,
 # сайт (k-afisha/k-afisha.github.io → deploy.yml + tt_images.py) кладёт копию афиши в /tt/<номер>.jpg
 # (JPEG, не больше 1080p — требование TikTok). Когда картинка открывается — бот публикует.
-TIKTOK_CLIENT_KEY = os.environ.get("TIKTOK_CLIENT_KEY", "")
-TIKTOK_CLIENT_SECRET = os.environ.get("TIKTOK_CLIENT_SECRET", "")
+TIKTOK_CLIENT_KEY = os.environ.get("TIKTOK_CLIENT_KEY", "").strip()       # strip: при копировании часто цепляется перенос строки
+TIKTOK_CLIENT_SECRET = os.environ.get("TIKTOK_CLIENT_SECRET", "").strip()
 TIKTOK_REDIRECT = SITE_URL + "/tiktok/"
 TIKTOK_SCOPES = "user.info.basic,video.publish,video.upload"
 TIKTOK_PER_RUN = 2           # постов в TikTok за запуск (лимит API — 6 запросов в минуту)
