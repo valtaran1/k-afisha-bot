@@ -2301,8 +2301,157 @@ TIKTOK_TAGS = "#корея #южнаякорея #русскиевкорее #а
 TIKTOK_API = "https://open.tiktokapis.com/v2/"
 
 
+# Основной путь с 19.12.2026 — через Buffer (официальный партнёр TikTok): своё приложение без аудита
+# публиковать не может, а аудит TikTok не даёт приложениям «только для своего аккаунта».
+BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
+BUFFER_API = "https://api.buffer.com"
+BUFFER_GAP_MIN = 90          # не чаще одного поста в TikTok раз в полтора часа
+BUFFER_DAY_MAX = 8           # и не больше 8 в сутки (лимит TikTok ~15) — чтобы не выглядеть спамом
+BUFFER_QUIET = (1, 8)        # ночью по Корее (01:00–08:00) не публикуем
+
+
 def tiktok_on():
-    return bool(TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET)
+    return bool(BUFFER_API_KEY or (TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET))
+
+
+def _buf_req(url, payload, extra=None, timeout=60):
+    h = {"Content-Type": "application/json", "Authorization": "Bearer " + BUFFER_API_KEY,
+         "User-Agent": "k-afisha-bot"}
+    h.update(extra or {})
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode() or "{}")
+        except ValueError:
+            return e.code, {}
+
+
+def _buf_gql(query, variables=None):
+    code, res = _buf_req(BUFFER_API, {"query": query, "variables": variables or {}})
+    errs = res.get("errors")
+    if code >= 400 or errs:
+        msg = "; ".join(f"{(x.get('extensions') or {}).get('code', '')} {x.get('message', '')}"
+                        for x in (errs or [])) or f"HTTP {code}"
+        raise RuntimeError(msg[:300])
+    return res.get("data") or {}
+
+
+def buf_channel(st):
+    """Организация и канал TikTok в Buffer (запоминаем, чтобы не спрашивать каждый раз)."""
+    b = st.setdefault("tiktok", {}).setdefault("buffer", {})
+    if b.get("org") and b.get("channel"):
+        return b["org"], b["channel"]
+    orgs = _buf_gql("query { account { organizations { id name } } }")["account"]["organizations"]
+    for o in orgs:
+        chans = _buf_gql("query { channels(input: {organizationId: %s}) "
+                         "{ id service name isQueuePaused } }" % json.dumps(o["id"]))["channels"]
+        for c in chans:
+            if "tiktok" in str(c.get("service", "")).lower():
+                b.update({"org": o["id"], "channel": c["id"], "name": c.get("name", "")})
+                log(f"Buffer: канал TikTok «{c.get('name', '')}» найден"
+                    + (" (очередь на паузе!)" if c.get("isQueuePaused") else ""))
+                return b["org"], b["channel"]
+    raise RuntimeError("в Buffer не подключён TikTok")
+
+
+def buf_upload(org, url):
+    """Buffer сам скачивает картинку по ссылке; возвращает id файла."""
+    name = f"poster{os.path.splitext(urllib.parse.urlparse(url).path)[1].lower() or '.jpg'}"
+    if not re.fullmatch(r"poster\.(jpe?g|png|webp|jfif|avif|heic)", name):
+        name = "poster.jpg"
+    code, res = _buf_req("https://uploads.buffer.com/uploads/url",
+                         {"url": url, "metadata": {"name": name, "organizationId": org}},
+                         extra={"Prefer": "wait=30"}, timeout=60)
+    if code >= 400 or not res.get("id"):
+        raise RuntimeError(f"картинка не загрузилась в Buffer: HTTP {code} {str(res)[:200]}")
+    aid, status = res["id"], res.get("status", "ready")
+    wait = 5
+    for _ in range(6):
+        if status == "ready":
+            return aid
+        if status == "failed":
+            raise RuntimeError("Buffer не смог обработать картинку")
+        time.sleep(wait)
+        wait = min(wait * 2, 30)
+        edges = _buf_gql("query { assets(input: {organizationId: %s, ids: [%s]}) "
+                         "{ edges { node { id status } } } }" % (json.dumps(org), json.dumps(aid)))["assets"]["edges"]
+        status = edges[0]["node"]["status"] if edges else "processing"
+    raise RuntimeError("Buffer слишком долго обрабатывает картинку")
+
+
+def buf_post(org, channel, item):
+    title, desc = tiktok_caption(item)
+    imgs = []
+    if _tt_image_ready(tiktok_image_url(item["mid"])):      # копия с сайта (JPEG ≤1080p) — надёжнее
+        imgs.append(tiktok_image_url(item["mid"]))
+    if item.get("img") and item["img"] not in imgs:
+        imgs.append(item["img"])                           # иначе — официальная афиша по исходной ссылке
+    last = None
+    for u in imgs:
+        try:
+            aid = buf_upload(org, u)
+            break
+        except Exception as e:
+            last = e
+    else:
+        raise last or RuntimeError("нет картинки")
+    data = _buf_gql(
+        "mutation($input: CreatePostInput!) { createPost(input: $input) { "
+        "... on PostActionSuccess { post { id status } } ... on MutationError { message } } }",
+        {"input": {"text": desc, "channelId": channel, "schedulingType": "automatic", "mode": "shareNow",
+                   "needsApproval": False, "assets": [{"image": {"id": aid}}],
+                   "metadata": {"tiktok": {"title": title, "isAiGenerated": False,
+                                           "isBrandedContent": False, "isBrandOrganic": False}}}})
+    res = data.get("createPost") or {}
+    if (res.get("post") or {}).get("id"):
+        return title, res["post"]["id"]
+    raise RuntimeError("Buffer не принял пост: " + str(res.get("message") or res)[:250])
+
+
+def run_buffer(st, q, now):
+    t = st["tiktok"]
+    if BUFFER_QUIET[0] <= now.hour < BUFFER_QUIET[1]:
+        return
+    pause = parse_dt(t.get("pause_until"))
+    if pause and pause > now:
+        log(f"TikTok: пауза до {t['pause_until']}, в очереди {len(q)}")
+        return
+    sent = [x for x in t.get("sent", []) if x.get("mode") == "buffer"]
+    last = max((parse_dt(x["at"]) for x in sent if parse_dt(x.get("at"))), default=None)
+    if last and now - last < timedelta(minutes=BUFFER_GAP_MIN):
+        return
+    if sum(1 for x in sent if (parse_dt(x.get("at")) or now) > now - timedelta(hours=24)) >= BUFFER_DAY_MAX:
+        log(f"TikTok: за сутки уже {BUFFER_DAY_MAX} постов, в очереди {len(q)}")
+        return
+    item = q[0]
+    try:
+        org, channel = buf_channel(st)
+        title, pid = buf_post(org, channel, item)
+    except Exception as e:
+        msg = str(e)
+        log(f"TikTok (Buffer): пост {item['mid']} не отправлен: {msg[:300]}")
+        if re.search(r"UNAUTHORIZED|FORBIDDEN|HTTP 401|HTTP 403", msg):
+            tt_warn_owner(st, "Buffer не принимает ключ BUFFER_API_KEY — создайте новый и замените секрет в GitHub.")
+            t["pause_until"] = (now + timedelta(hours=6)).isoformat(timespec="seconds")
+        elif re.search(r"RATE_LIMIT|Limit|limit|429", msg):
+            t["pause_until"] = (now + timedelta(hours=3)).isoformat(timespec="seconds")
+        elif "не подключён TikTok" in msg:
+            t.get("buffer", {}).clear()
+            tt_warn_owner(st, "В Buffer отключился TikTok — подключите @kafisha39 заново (Buffer → Channels).")
+            t["pause_until"] = (now + timedelta(hours=6)).isoformat(timespec="seconds")
+        else:
+            item["tries"] = item.get("tries", 0) + 1
+            t.get("buffer", {}).pop("channel", None)      # вдруг канал переподключили — найдём заново
+        return
+    q.remove(item)
+    t.setdefault("sent", []).append({"mid": item["mid"], "at": now.isoformat(timespec="seconds"),
+                                     "mode": "buffer", "id": pid})
+    del t["sent"][:-300]
+    t["warned"] = False
+    log(f"TikTok (Buffer): опубликовано — пост {item['mid']} «{title[:50]}», в очереди ещё {len(q)}")
 
 
 def _tt_key():
@@ -2483,6 +2632,9 @@ def run_tiktok(st):
         log(f"TikTok: из очереди убрано устаревших: {before - len(q)}")
     if not q:
         return
+    if BUFFER_API_KEY:
+        run_buffer(st, q, now)
+        return
     if not t.get("auth"):
         log(f"TikTok: аккаунт не подключён (режим tiktok-auth), в очереди {len(q)}")
         return
@@ -2579,6 +2731,16 @@ def main():
     elif MODE.startswith("tiktok-code:"):       # код со страницы k-afisha.github.io/tiktok/
         if tiktok_on():
             tt_exchange(st, MODE.split(":", 1)[1])
+    elif MODE == "buffer":                      # проверка ключа Buffer и канала TikTok, без публикаций
+        if not BUFFER_API_KEY:
+            log("Buffer: нет секрета BUFFER_API_KEY")
+        else:
+            st.setdefault("tiktok", {}).pop("buffer", None)
+            try:
+                buf_channel(st)
+                log(f"Buffer: всё в порядке, в очереди TikTok {len(st['tiktok'].get('queue', []))}")
+            except Exception as e:
+                log("Buffer: ошибка:", str(e)[:300])
     elif MODE == "tiktok":                      # только очередь TikTok, без поиска событий
         run_tiktok(st)
     else:
