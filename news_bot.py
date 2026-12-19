@@ -21,6 +21,9 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -2308,6 +2311,11 @@ BUFFER_API = "https://api.buffer.com"
 BUFFER_GAP_MIN = 90          # не чаще одного поста в TikTok раз в полтора часа
 BUFFER_DAY_MAX = 8           # и не больше 8 в сутки (лимит TikTok ~15) — чтобы не выглядеть спамом
 BUFFER_QUIET = (1, 8)        # ночью по Корее (01:00–08:00) не публикуем
+# Афиша уходит в TikTok видеороликом (8 секунд: афиша целиком, без изменений, на тёмном фоне 9:16).
+# Почему не фото: с 19.12.2026 у Buffer сбой «TikTok photo posts failing to publish», видео не затронуто.
+# Если ffmpeg нет (запуск с компьютера) — отправляем фото, как раньше.
+BUFFER_VIDEO = True
+BUFFER_VIDEO_SEC = 8
 
 
 def tiktok_on():
@@ -2367,23 +2375,121 @@ def buf_upload(org, url):
                          extra={"Prefer": "wait=30"}, timeout=60)
     if code >= 400 or not res.get("id"):
         raise RuntimeError(f"картинка не загрузилась в Buffer: HTTP {code} {str(res)[:200]}")
-    aid, status = res["id"], res.get("status", "ready")
+    return _buf_wait(org, res["id"], res.get("status", "ready"))
+
+
+def _buf_wait(org, aid, status, rounds=6):
+    """Ждём, пока Buffer обработает загруженный файл."""
     wait = 5
-    for _ in range(6):
+    for _ in range(rounds):
         if status == "ready":
             return aid
         if status == "failed":
-            raise RuntimeError("Buffer не смог обработать картинку")
+            raise RuntimeError("Buffer не смог обработать файл")
         time.sleep(wait)
         wait = min(wait * 2, 30)
         edges = _buf_gql("query { assets(input: {organizationId: %s, ids: [%s]}) "
                          "{ edges { node { id status } } } }" % (json.dumps(org), json.dumps(aid)))["assets"]["edges"]
         status = edges[0]["node"]["status"] if edges else "processing"
-    raise RuntimeError("Buffer слишком долго обрабатывает картинку")
+    raise RuntimeError("Buffer слишком долго обрабатывает файл")
+
+
+def buf_upload_bytes(org, data, name):
+    """Загрузка файла прямо из бота (протокол tus, до 100 МБ одним запросом)."""
+    b64 = lambda s: base64.b64encode(s.encode()).decode()
+    h = {"Authorization": "Bearer " + BUFFER_API_KEY, "User-Agent": "k-afisha-bot",
+         "Tus-Resumable": "1.0.0", "Content-Type": "application/offset+octet-stream",
+         "Upload-Length": str(len(data)),
+         "Upload-Metadata": f"filename {b64(name)},organizationId {b64(org)}"}
+    req = urllib.request.Request("https://uploads.buffer.com/uploads", data=data, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            code, body = r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"видео не загрузилось в Buffer: HTTP {e.code} {e.read().decode(errors='replace')[:200]}")
+    try:
+        res = json.loads(body or "{}")
+    except ValueError:
+        res = {}
+    res = res.get("asset", res) if isinstance(res, dict) else {}
+    if not res.get("id"):
+        raise RuntimeError(f"видео не загрузилось в Buffer: HTTP {code} {body[:200]}")
+    return _buf_wait(org, res["id"], res.get("status", "ready"), rounds=10)
+
+
+_ffmpeg_path = None
+
+
+def _ffmpeg():
+    """ffmpeg: на GitHub Actions при необходимости ставим сами (бесплатно, ~1 минута)."""
+    global _ffmpeg_path
+    if _ffmpeg_path is None:
+        _ffmpeg_path = shutil.which("ffmpeg") or ""
+        if not _ffmpeg_path and os.environ.get("GITHUB_ACTIONS"):
+            log("TikTok: ставлю ffmpeg для видео…")
+            for cmd in (["sudo", "apt-get", "update", "-qq"],
+                        ["sudo", "apt-get", "install", "-y", "-qq", "--no-install-recommends", "ffmpeg"]):
+                try:
+                    subprocess.run(cmd, check=True, timeout=300, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as e:
+                    log("TikTok: ffmpeg не установился:", str(e)[:150])
+                    break
+            _ffmpeg_path = shutil.which("ffmpeg") or ""
+    return _ffmpeg_path
+
+
+def poster_video(img_url):
+    """Видео 1080×1920: официальная афиша целиком, без обрезки и изменений, по центру на тёмном фоне,
+    с тишиной вместо звука (TikTok сам предложит музыку). Возвращает байты mp4 или None."""
+    ff = _ffmpeg()
+    if not ff:
+        return None
+    raw, _, _ = http(img_url, timeout=40, max_bytes=25_000_000)
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "poster"), os.path.join(d, "poster.mp4")
+        with open(src, "wb") as f:
+            f.write(raw)
+        cmd = [ff, "-y", "-loglevel", "error", "-loop", "1", "-i", src,
+               "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", str(BUFFER_VIDEO_SEC),
+               "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,"
+                      "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x111111,setsar=1,fps=30,format=yuv420p",
+               "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "22",
+               "-c:a", "aac", "-b:a", "64k", "-shortest", "-movflags", "+faststart", out]
+        p = subprocess.run(cmd, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if p.returncode or not os.path.exists(out):
+            raise RuntimeError("ffmpeg: " + p.stderr.decode(errors="replace")[-200:])
+        with open(out, "rb") as f:
+            return f.read()
 
 
 def buf_post(org, channel, item):
-    title, desc = tiktok_caption(item)
+    """Публикация в TikTok через Buffer: сначала видео из афиши, если не вышло — фото."""
+    if item.get("desc"):                                   # повтор поста, который Buffer не смог выложить
+        title, desc = item.get("title", ""), item["desc"]
+    else:
+        title, desc = tiktok_caption(item)
+    if BUFFER_VIDEO and not item.get("photo"):
+        try:
+            video = poster_video(item["img"])
+        except Exception as e:
+            log(f"TikTok: видео из афиши {item['mid']} не получилось: {str(e)[:200]}")
+            video = None
+        if video:
+            aid = buf_upload_bytes(org, video, "poster.mp4")
+            text = (f"{title}\n\n{desc}" if title and title not in desc else desc)
+            if len(text) > 2200:                           # с видео TikTok принимает до 2200 знаков
+                text = text[:2199] + "…"
+            data = _buf_gql(
+                "mutation($input: CreatePostInput!) { createPost(input: $input) { "
+                "... on PostActionSuccess { post { id status } } ... on MutationError { message } } }",
+                {"input": {"text": text, "channelId": channel, "schedulingType": "automatic", "mode": "shareNow",
+                           "needsApproval": False, "assets": [{"video": {"id": aid}}],
+                           "metadata": {"tiktok": {"isAiGenerated": False, "isBrandedContent": False,
+                                                   "isBrandOrganic": False}}}})
+            res = data.get("createPost") or {}
+            if (res.get("post") or {}).get("id"):
+                return title or text[:60], res["post"]["id"]
+            raise RuntimeError("Buffer не принял видео: " + str(res.get("message") or res)[:250])
     imgs = []
     if _tt_image_ready(tiktok_image_url(item["mid"])):      # копия с сайта (JPEG ≤1080p) — надёжнее
         imgs.append(tiktok_image_url(item["mid"]))
@@ -2398,6 +2504,8 @@ def buf_post(org, channel, item):
             last = e
     else:
         raise last or RuntimeError("нет картинки")
+    if not title:
+        title = desc.strip().split("\n")[0][:89]
     data = _buf_gql(
         "mutation($input: CreatePostInput!) { createPost(input: $input) { "
         "... on PostActionSuccess { post { id status } } ... on MutationError { message } } }",
@@ -2409,6 +2517,39 @@ def buf_post(org, channel, item):
     if (res.get("post") or {}).get("id"):
         return title, res["post"]["id"]
     raise RuntimeError("Buffer не принял пост: " + str(res.get("message") or res)[:250])
+
+
+def buf_check(st, q, now):
+    """Buffer принимает пост сразу, а в TikTok выкладывает позже — и может не выложить.
+    Проверяем недавние посты: не вышедший — удаляем из Buffer (освобождаем место) и ставим в очередь заново."""
+    t = st["tiktok"]
+    todo = [x for x in t.get("sent", []) if x.get("mode") == "buffer" and not x.get("ok") and x.get("id")
+            and (parse_dt(x.get("at")) or now) > now - timedelta(days=3)][-6:]
+    for x in todo:
+        try:
+            p = _buf_gql("query { post(input: {id: %s}) { id status text assets { source } } }"
+                         % json.dumps(x["id"])).get("post")
+        except Exception as e:
+            if "NOT_FOUND" in str(e):
+                x["ok"] = "gone"
+            else:
+                log(f"TikTok (Buffer): статус поста {x['mid']} не узнать: {str(e)[:200]}")
+            continue
+        status = str((p or {}).get("status", "")).lower()
+        if status == "sent":
+            x["ok"] = True
+            log(f"TikTok (Buffer): пост {x['mid']} вышел в TikTok")
+        elif status in ("error", "failed"):
+            src = next((a.get("source") for a in (p.get("assets") or []) if a.get("source")), "")
+            x["mode"] = "buffer-error"
+            log(f"TikTok (Buffer): пост {x['mid']} не вышел в TikTok — отправлю заново")
+            try:
+                _buf_gql("mutation { deletePost(input: {id: %s}) { __typename } }" % json.dumps(x["id"]))
+            except Exception as e:
+                log("TikTok (Buffer): старый пост не удалён:", str(e)[:150])
+            if src and p.get("text") and x.get("redo", 0) < 2 and not any(y["mid"] == x["mid"] for y in q):
+                q.insert(0, {"mid": x["mid"], "title": "", "desc": p["text"], "img": src,
+                             "at": now.isoformat(timespec="seconds"), "redo": x.get("redo", 0) + 1})
 
 
 def run_buffer(st, q, now):
@@ -2448,10 +2589,10 @@ def run_buffer(st, q, now):
         return
     q.remove(item)
     t.setdefault("sent", []).append({"mid": item["mid"], "at": now.isoformat(timespec="seconds"),
-                                     "mode": "buffer", "id": pid})
+                                     "mode": "buffer", "id": pid, "redo": item.get("redo", 0)})
     del t["sent"][:-300]
     t["warned"] = False
-    log(f"TikTok (Buffer): опубликовано — пост {item['mid']} «{title[:50]}», в очереди ещё {len(q)}")
+    log(f"TikTok (Buffer): отправлено в Buffer — пост {item['mid']} «{title[:50]}», в очереди ещё {len(q)}")
 
 
 def _tt_key():
@@ -2630,10 +2771,15 @@ def run_tiktok(st):
     q[:] = [x for x in q if (parse_dt(x.get("at")) or now) >= cutoff and x.get("tries", 0) < 3]
     if len(q) < before:
         log(f"TikTok: из очереди убрано устаревших: {before - len(q)}")
-    if not q:
-        return
     if BUFFER_API_KEY:
-        run_buffer(st, q, now)
+        try:
+            buf_check(st, q, now)
+        except Exception as e:
+            log("TikTok (Buffer): проверка постов не удалась:", str(e)[:200])
+        if q:
+            run_buffer(st, q, now)
+        return
+    if not q:
         return
     if not t.get("auth"):
         log(f"TikTok: аккаунт не подключён (режим tiktok-auth), в очереди {len(q)}")
