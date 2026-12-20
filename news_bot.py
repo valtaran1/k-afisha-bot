@@ -2316,6 +2316,18 @@ BUFFER_QUIET = (1, 8)        # ночью по Корее (01:00–08:00) не �
 # Если ffmpeg нет (запуск с компьютера) — отправляем фото, как раньше.
 BUFFER_VIDEO = True
 BUFFER_VIDEO_SEC = 8
+# Фоновая музыка роликов: Kevin MacLeod (incompetech.com), лицензия CC BY 4.0 — бесплатно для любых видео,
+# обязательна подпись с автором (бот добавляет её в описание). Песни исполнителей с афиш вшивать нельзя:
+# TikTok распознаёт чужую музыку, глушит ролики и даёт аккаунту предупреждения (вплоть до блокировки).
+MUSIC_URL = "https://incompetech.com/music/royalty-free/mp3-royaltyfree/{}.mp3"
+MUSIC = {
+    "classic": ["Gymnopedie No 1", "Canon in D Major"],                         # классика, органная, камерная
+    "calm": ["Dreamer", "Wallpaper", "Airport Lounge"],                          # выставки, спектакли, фестивали
+    "pop": ["Hyperfun", "Pamgaea", "Funky Chunk", "Inspired", "Life of Riley"],  # концерты, мюзиклы, шоу
+}
+MUSIC_CLASSIC = re.compile(r"классич|симфон|оркестр|фортепиан|пианист|скрипач|виолонч|органн|орган\b|опер[аыуе]\b|"
+                           r"클래식|오케스트라|교향|피아노|바이올린|첼로|리사이틀|오페라", re.I)
+MUSIC_CALM = re.compile(r"выставк|экспозиц|музе[йя]|спектакл|драм|театр|фестивал|ярмарк|전시|연극|축제|박람회", re.I)
 
 
 def tiktok_on():
@@ -2438,28 +2450,61 @@ def _ffmpeg():
     return _ffmpeg_path
 
 
-def poster_video(img_url):
+def pick_music(item):
+    """Трек под жанр события (одно и то же событие — всегда один трек)."""
+    text = f"{item.get('title', '')} {item.get('text', '')} {item.get('desc', '')}"
+    if MUSIC_CLASSIC.search(text):
+        kind = "classic"
+    elif re.search(r"мюзикл|뮤지컬|концерт|콘서트|шоу", text, re.I):
+        kind = "pop"
+    elif MUSIC_CALM.search(text):
+        kind = "calm"
+    else:
+        kind = "pop"
+    tracks = MUSIC[kind]
+    return tracks[int(item.get("mid") or 0) % len(tracks)]
+
+
+def music_credit(name):
+    return (f"🎵 Музыка: «{name}» Kevin MacLeod (incompetech.com), Licensed under Creative Commons: "
+            "By Attribution 4.0 https://creativecommons.org/licenses/by/4.0/")
+
+
+def poster_video(img_url, music=None):
     """Видео 1080×1920: официальная афиша целиком, без обрезки и изменений, по центру на тёмном фоне,
-    с тишиной вместо звука (TikTok сам предложит музыку). Возвращает байты mp4 или None."""
+    с фоновой музыкой (если трек не скачался — с тишиной). Возвращает (байты mp4, трек или None) либо None."""
     ff = _ffmpeg()
     if not ff:
         return None
     raw, _, _ = http(img_url, timeout=40, max_bytes=25_000_000)
     with tempfile.TemporaryDirectory() as d:
-        src, out = os.path.join(d, "poster"), os.path.join(d, "poster.mp4")
+        src, out, mp3 = os.path.join(d, "poster"), os.path.join(d, "poster.mp4"), os.path.join(d, "music.mp3")
         with open(src, "wb") as f:
             f.write(raw)
-        cmd = [ff, "-y", "-loglevel", "error", "-loop", "1", "-i", src,
-               "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", str(BUFFER_VIDEO_SEC),
+        if music:
+            try:
+                audio, _, _ = http(MUSIC_URL.format(urllib.parse.quote(music)), timeout=60, max_bytes=30_000_000)
+                if len(audio) < 100_000:
+                    raise RuntimeError("слишком маленький файл")
+                with open(mp3, "wb") as f:
+                    f.write(audio)
+            except Exception as e:
+                log(f"TikTok: музыка «{music}» не скачалась: {str(e)[:150]} — ролик будет без звука")
+                music = None
+        sec = BUFFER_VIDEO_SEC
+        audio_in = (["-ss", "8", "-i", mp3] if music else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
+        cmd = [ff, "-y", "-loglevel", "error", "-loop", "1", "-i", src, *audio_in, "-t", str(sec),
                "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,"
                       "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x111111,setsar=1,fps=30,format=yuv420p",
+               "-af", f"afade=t=in:d=0.7,afade=t=out:st={sec - 1.5}:d=1.5",
+               "-map", "0:v", "-map", "1:a",
                "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "22",
-               "-c:a", "aac", "-b:a", "64k", "-shortest", "-movflags", "+faststart", out]
+               "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", out]
         p = subprocess.run(cmd, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if p.returncode or not os.path.exists(out):
             raise RuntimeError("ffmpeg: " + p.stderr.decode(errors="replace")[-200:])
         with open(out, "rb") as f:
-            return f.read()
+            return f.read(), music
 
 
 def buf_post(org, channel, item):
@@ -2470,15 +2515,20 @@ def buf_post(org, channel, item):
         title, desc = tiktok_caption(item)
     if BUFFER_VIDEO and not item.get("photo"):
         try:
-            video = poster_video(item["img"])
+            made = poster_video(item["img"], pick_music(item))
         except Exception as e:
             log(f"TikTok: видео из афиши {item['mid']} не получилось: {str(e)[:200]}")
-            video = None
-        if video:
+            made = None
+        if made:
+            video, music = made
+            log(f"TikTok: ролик к посту {item['mid']} готов, музыка: {music or 'нет'}")
             aid = buf_upload_bytes(org, video, "poster.mp4")
+            desc = "\n".join(l for l in desc.split("\n") if "incompetech.com" not in l).rstrip()
             text = (f"{title}\n\n{desc}" if title and title not in desc else desc)
-            if len(text) > 2200:                           # с видео TikTok принимает до 2200 знаков
-                text = text[:2199] + "…"
+            credit = ("\n\n" + music_credit(music)) if music else ""
+            if len(text) + len(credit) > 2200:             # с видео TikTok принимает до 2200 знаков
+                text = text[:2199 - len(credit)] + "…"
+            text += credit
             data = _buf_gql(
                 "mutation($input: CreatePostInput!) { createPost(input: $input) { "
                 "... on PostActionSuccess { post { id status } } ... on MutationError { message } } }",
