@@ -2600,8 +2600,11 @@ def video_info(item):
 
 
 def _wrap(draw, text, font, maxw):
+    # короткие предлоги и «26 января» не отрываем от следующего слова (неразрывный пробел)
+    text = re.sub(r"(?<![^\s«(])(в|во|на|и|с|со|к|о|у|до|по|от|за|из|В|На|С|К|О|У|До|По|От|За|Из) ", "\\1\u00a0", text)
+    text = re.sub(r"(\d{1,2}) (?=[а-яё])", "\\1\u00a0", text)
     lines, cur = [], ""
-    for w in text.split():
+    for w in text.split(" "):
         t = f"{cur} {w}".strip()
         if draw.textlength(t, font=font) <= maxw or not cur:
             cur = t
@@ -2686,7 +2689,7 @@ def render_video_frames(info, poster, write):
     pw2, ph2 = max(1, int(pw * scale)), max(1, int(ph * scale))
     framed = Image.new("RGB", (pw2 + 16, ph2 + 16), V_WHITE)
     framed.paste(poster.resize((pw2, ph2), Image.LANCZOS), (8, 8))
-    py = top + max(0, (room_h - framed.size[1]) // 2)
+    py = top + max(0, (V_BOTTOM - top - framed.size[1] - 40 - text_h) // 2)   # афиша и подписи — по центру
     pcx, pcy = VW / 2, py + framed.size[1] / 2
     text_layer = Image.new("RGBA", (VW, VH), (0, 0, 0, 0))
     td = ImageDraw.Draw(text_layer)
