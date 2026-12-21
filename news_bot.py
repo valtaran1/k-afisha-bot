@@ -17,12 +17,14 @@ import base64
 import hashlib
 import hmac
 import html
+import io
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -448,6 +450,10 @@ def fetch_details(it):
                     if not GENERIC_IMG.search(s)), None)        # без заглушки «нет изображения»
         perf = re.search(r'(https?://ticket\.yes24\.com/Perf/\d+)', page)
         links = [perf.group(1)] if perf else []
+        if not links:                                   # ссылка на страницу билетов спрятана в JS-вызове
+            pid = re.search(r"GetSiteDetailURL\((\d+)\)", page)
+            if pid:
+                links = [f"https://ticket.yes24.com/Perf/{pid.group(1)}"]
         return strip_tags(page)[:7000], img, links + [it["url"]]
 
     url = it["url"]
@@ -2470,13 +2476,283 @@ def music_credit(name):
             "By Attribution 4.0 https://creativecommons.org/licenses/by/4.0/")
 
 
-def poster_video(img_url, music=None):
-    """Видео 1080×1920: официальная афиша целиком, без обрезки и изменений, по центру на тёмном фоне,
-    с фоновой музыкой (если трек не скачался — с тишиной). Возвращает (байты mp4, трек или None) либо None."""
+# ---- оформление ролика (с 21.12.2026): кадр-вопрос «Куда сходить в Пусане 26 января?» (2 с),
+# затем афиша в рамке (плавно приближается) и крупные подписи: жанр и город, название, дата, место, цена,
+# «Билеты — в Telegram». Афиша — целиком и без изменений, текст только вокруг неё.
+# Всё важное — в «безопасной зоне», которую TikTok не закрывает своими кнопками и подписью.
+VW, VH, VFPS = 1080, 1920, 30
+V_BG, V_ACCENT, V_ACCENT_TEXT = (30, 26, 70), (239, 159, 39), (65, 36, 2)
+V_WHITE, V_SOFT = (255, 255, 255), (206, 203, 246)
+V_TOP, V_BOTTOM, V_SIDE = 230, 1480, 80        # безопасная зона кадра
+V_HOOK_SEC, V_FADE_SEC = 2.2, 0.3
+V_MAX_UPSCALE = 2.5                             # маленькую афишу не растягиваем сильнее — иначе «мыло»
+V_GENRES = [("мюзикл", "Мюзикл"), ("спектакл", "Спектакль"), ("опер", "Опера"), ("балет", "Балет"),
+            ("выставк", "Выставка"), ("фестивал", "Фестиваль"), ("ярмарк", "Ярмарка"),
+            ("классик", "Классический концерт"), ("концерт", "Концерт"), ("шоу", "Шоу")]
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2460-\u27BF\u2B00-\u2BFF\uFE0F\u200D\u20E3]")
+_KO = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]")
+
+_pil = None
+_font_paths = {}
+
+
+def _pillow():
+    """Pillow для рисования кадров: на GitHub Actions при необходимости ставим сами."""
+    global _pil
+    if _pil is None:
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            if os.environ.get("GITHUB_ACTIONS"):
+                try:
+                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "pillow"], check=True,
+                                   timeout=240, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    import importlib
+                    importlib.invalidate_caches()
+                except Exception as e:
+                    log("TikTok: Pillow не установился:", str(e)[:150])
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            _pil = (Image, ImageDraw, ImageFont)
+        except ImportError:
+            _pil = False
+    return _pil
+
+
+def _font_file(weight):
+    """Шрифт Montserrat (Google Fonts, свободная лицензия OFL, есть кириллица); запасной — DejaVu."""
+    if weight in _font_paths:
+        return _font_paths[weight]
+    path = ""
+    try:
+        css = decode(*http(f"https://fonts.googleapis.com/css2?family=Montserrat:wght@{weight}",
+                           timeout=20, headers={"User-Agent": "Wget/1.21"})[:2])
+        m = re.search(r"url\((https://[^)]+\.ttf)\)", css)
+        if m:
+            data, _, _ = http(m.group(1), timeout=30, max_bytes=5_000_000)
+            path = os.path.join(tempfile.gettempdir(), f"kafisha-montserrat-{weight}.ttf")
+            with open(path, "wb") as f:
+                f.write(data)
+    except Exception as e:
+        log(f"TikTok: шрифт Montserrat {weight} не скачался: {str(e)[:120]}")
+        path = ""
+    if not path:
+        name = "DejaVuSans-Bold.ttf" if weight >= 600 else "DejaVuSans.ttf"
+        for p in (f"/usr/share/fonts/truetype/dejavu/{name}", f"C:/Windows/Fonts/{'arialbd' if weight >= 600 else 'arial'}.ttf"):
+            if os.path.exists(p):
+                path = p
+                break
+    _font_paths[weight] = path
+    return path
+
+
+def _font(weight, size):
+    _, _, ImageFont = _pil
+    path = _font_file(weight)
+    return ImageFont.truetype(path, size) if path else ImageFont.load_default(size)
+
+
+def _clean_line(s):
+    return re.sub(r"\s+", " ", _EMOJI.sub("", s or "")).strip(" ·")
+
+
+def _no_korean(s):
+    """Для кадра — только русский: убираем корейские названия в скобках (они есть в описании)."""
+    prev = None
+    while prev != s:
+        prev, s = s, re.sub(r"\s*\([^()]*[\uAC00-\uD7A3][^()]*\)", "", s)
+    s = _KO.sub("", s)
+    s = re.sub(r"\(\s*\)|\[\s*\]", "", s)
+    return re.sub(r"\s{2,}", " ", s).strip(" ,;:–-")
+
+
+def _city_in(city):
+    c = (city or "").strip()
+    if not c or re.search(r"[,/ ]", c):
+        return "в Корее"
+    if c in ("Чеджу", "Чеджудо", "остров Чеджу"):
+        return "на Чеджу"
+    if c[-1].lower() in "аеёиоуыэюя":
+        return "в " + c
+    if c.endswith("ь"):
+        return "в " + c[:-1] + "и"
+    return "в " + c + "е"
+
+
+def video_info(item):
+    """Текст для кадров ролика — из поста Telegram (строки 📅 🕐 📍 💰)."""
+    raw = item.get("text") or item.get("desc") or ""
+    lines = [l.strip() for l in strip_tags(raw.replace("\n", "<br>")).splitlines() if l.strip()]
+    fact = lambda e: _clean_line(next((l for l in lines if l.startswith(e)), ""))
+    title = _no_korean(_clean_line(strip_tags(item.get("title") or (lines[0] if lines else ""))))
+    date = re.sub(r",?\s*20\d\d( года| г\.?)?", "", fact("📅")).strip(" ,")
+    tm = fact("🕐")
+    when = date + (f" · {tm}" if tm and len(tm) <= 22 else "")
+    place = _no_korean(fact("📍"))
+    price = re.sub(r"\s*\(.*$", "", fact("💰")).strip(" ,;")
+    low = f"{title} {raw}".lower()
+    genre = next((name for key, name in V_GENRES if key in low), "Событие")
+    city = (item.get("city") or "").strip()
+    one_day = re.fullmatch(r"\d{1,2} [а-яё]+", date)
+    hook = f"Куда сходить {_city_in(city)}" + (f" {date}" if one_day else "") + "?"
+    return {"hook": hook, "label": f"{genre} · {city}" if city else genre, "title": title,
+            "when": when, "place": place[:90], "price": price if len(price) <= 40 else ""}
+
+
+def _wrap(draw, text, font, maxw):
+    lines, cur = [], ""
+    for w in text.split():
+        t = f"{cur} {w}".strip()
+        if draw.textlength(t, font=font) <= maxw or not cur:
+            cur = t
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _fit(draw, text, weight, sizes, maxw, max_lines):
+    """Подбираем размер шрифта, чтобы текст влез в max_lines строк; иначе — обрезаем с «…»."""
+    for size in sizes:
+        font = _font(weight, size)
+        lines = _wrap(draw, text, font, maxw)
+        if len(lines) <= max_lines:
+            return font, lines
+    lines = lines[:max_lines]
+    last = lines[-1]
+    while last and draw.textlength(last + "…", font=font) > maxw:
+        last = last[:-1]
+    lines[-1] = last.rstrip(" ,.;:–-") + "…"
+    return font, lines
+
+
+def _text_block(draw, y, lines, font, color, gap=10):
+    """Рисует строки по центру начиная с y, возвращает y под последней строкой."""
+    for l in lines:
+        w = draw.textlength(l, font=font)
+        draw.text(((VW - w) / 2, y), l, font=font, fill=color)
+        y += font.size + gap
+    return y
+
+
+def _pill(draw, cx, y, text, font, bg, fg):
+    w = draw.textlength(text, font=font)
+    pad_x, pad_y = 34, 16
+    draw.rounded_rectangle((cx - w / 2 - pad_x, y, cx + w / 2 + pad_x, y + font.size + 2 * pad_y),
+                           radius=(font.size + 2 * pad_y) // 2, fill=bg)
+    draw.text((cx - w / 2, y + pad_y - font.size * 0.08), text, font=font, fill=fg)
+    return y + font.size + 2 * pad_y
+
+
+def _layer_size(draw, blocks):
+    return sum(len(lines) * (font.size + 10) + extra for font, lines, _, extra in blocks)
+
+
+def render_video_frames(info, poster, write):
+    """Рисует кадры ролика (RGB 1080×1920) и отдаёт их в write(bytes)."""
+    Image, ImageDraw, _ = _pil
+    maxw = VW - 2 * V_SIDE
+
+    # кадр 1: вопрос-заставка
+    hook = Image.new("RGB", (VW, VH), V_BG)
+    d = ImageDraw.Draw(hook)
+    _pill(d, VW / 2, V_TOP + 40, "К-Афиша · события в Корее", _font(600, 40), V_ACCENT, V_ACCENT_TEXT)
+    hf, hl = _fit(d, info["hook"], 800, (112, 100, 90, 80, 72), maxw, 4)
+    lf, ll = _fit(d, info["label"], 500, (54, 48, 42), maxw, 2)
+    total = len(hl) * (hf.size + 14) + 50 + len(ll) * (lf.size + 10)
+    y = (V_TOP + V_BOTTOM) / 2 - total / 2
+    y = _text_block(d, y, hl, hf, V_WHITE, gap=14) + 50
+    _text_block(d, y, ll, lf, V_SOFT)
+
+    # кадр 2: афиша и подписи
+    base = Image.new("RGB", (VW, VH), V_BG)
+    d = ImageDraw.Draw(base)
+    top = _pill(d, VW / 2, V_TOP, info["label"], _font(600, 44), V_ACCENT, V_ACCENT_TEXT) + 36
+    blocks = []
+    tf, tl = _fit(d, info["title"], 800, (68, 62, 56, 50), maxw, 3)
+    blocks.append((tf, tl, V_WHITE, 14))
+    for key, size, lines_max in (("when", 46, 2), ("place", 40, 2), ("price", 40, 1)):
+        if info.get(key):
+            f, l = _fit(d, info[key], 500, (size, size - 4, size - 8), maxw, lines_max)
+            blocks.append((f, l, V_SOFT, 6))
+    cf = _font(700, 44)
+    blocks.append((cf, ["Билеты — в Telegram @k_afiisha"], V_ACCENT, 0))
+    text_h = _layer_size(d, blocks) + 30
+    room_h = V_BOTTOM - text_h - top - 40
+    pw, ph = poster.size
+    scale = min(860 / pw, max(room_h, 300) / ph, V_MAX_UPSCALE)
+    pw2, ph2 = max(1, int(pw * scale)), max(1, int(ph * scale))
+    framed = Image.new("RGB", (pw2 + 16, ph2 + 16), V_WHITE)
+    framed.paste(poster.resize((pw2, ph2), Image.LANCZOS), (8, 8))
+    py = top + max(0, (room_h - framed.size[1]) // 2)
+    pcx, pcy = VW / 2, py + framed.size[1] / 2
+    text_layer = Image.new("RGBA", (VW, VH), (0, 0, 0, 0))
+    td = ImageDraw.Draw(text_layer)
+    y = py + framed.size[1] + 40
+    for f, l, color, extra in blocks:
+        y = _text_block(td, y, l, f, color) + extra
+
+    def poster_frame(k):                      # k: 0..1 — плавное приближение афиши 92% → 100%
+        s = 0.92 + 0.08 * (1 - (1 - k) ** 3)
+        img = base.copy()
+        fw, fh = int(framed.size[0] * s), int(framed.size[1] * s)
+        img.paste(framed.resize((fw, fh), Image.BILINEAR), (int(pcx - fw / 2), int(pcy - fh / 2)))
+        return img
+
+    full = poster_frame(1).convert("RGBA")
+    full.alpha_composite(text_layer)
+    n_total = VFPS * BUFFER_VIDEO_SEC
+    n_hook, n_fade = int(VFPS * V_HOOK_SEC), int(VFPS * V_FADE_SEC)
+    n_anim = int(VFPS * 1.6)
+    bg = Image.new("RGB", (VW, VH), V_BG)
+    for i in range(n_total):
+        if i < n_hook:
+            fr = Image.blend(bg, hook, min(1, (i + 1) / 8))
+        elif i < n_hook + n_fade:
+            fr = Image.blend(hook, poster_frame(0), (i - n_hook + 1) / n_fade)
+        else:
+            j = i - n_hook - n_fade
+            if j < n_anim:
+                fr = poster_frame(j / n_anim).convert("RGBA")
+                t = text_layer.copy()
+                alpha = min(1.0, max(0.0, (j - 6) / 14))
+                t.putalpha(t.getchannel("A").point(lambda a: int(a * alpha)))
+                fr.alpha_composite(t)
+                fr = fr.convert("RGB")
+            else:
+                fr = full.convert("RGB") if j == n_anim else fr
+        write(fr.tobytes())
+
+
+def best_poster(item):
+    """У YES24 в анонсе до открытия продаж — превью 200×280; когда появляется страница билетов,
+    там та же афиша крупнее (430×602). Берём её, если уже есть."""
+    url = item.get("img") or ""
+    m = re.search(r"NoticeMain\.aspx#id=(\d+)", item.get("text") or "")
+    if "BoardNotice" in url and m:
+        try:
+            page = get_text("https://ticket.yes24.com/New/Notice/Ajax/axRead.aspx",
+                            data={"bId": m.group(1), "genre": "", "province": "", "order": "1"},
+                            headers={"Referer": "https://ticket.yes24.com/New/Notice/NoticeMain.aspx",
+                                     "X-Requested-With": "XMLHttpRequest"})
+            big = re.search(r"//tkfile\.yes24\.com/upload2/PerfBlog/[^\"'\s]+\.(?:jpe?g|png|gif)", page, re.I)
+            if big:
+                return "https:" + big.group(0)
+        except Exception as e:
+            log("TikTok: крупная афиша YES24 не найдена:", str(e)[:120])
+    return url
+
+
+def poster_video(item, music=None):
+    """Ролик 1080×1920 по оформлению выше, с фоновой музыкой (если трек не скачался — с тишиной).
+    Если нарисовать кадры не вышло — простой ролик: афиша по центру на тёмном фоне.
+    Возвращает (байты mp4, трек или None) либо None (нет ffmpeg)."""
     ff = _ffmpeg()
     if not ff:
         return None
-    raw, _, _ = http(img_url, timeout=40, max_bytes=25_000_000)
+    raw, _, _ = http(best_poster(item), timeout=40, max_bytes=25_000_000)
     with tempfile.TemporaryDirectory() as d:
         src, out, mp3 = os.path.join(d, "poster"), os.path.join(d, "poster.mp4"), os.path.join(d, "music.mp3")
         with open(src, "wb") as f:
@@ -2493,6 +2769,33 @@ def poster_video(img_url, music=None):
                 music = None
         sec = BUFFER_VIDEO_SEC
         audio_in = (["-ss", "8", "-i", mp3] if music else ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
+        audio_out = ["-af", f"afade=t=in:d=0.7,afade=t=out:st={sec - 1.5}:d=1.5", "-map", "0:v", "-map", "1:a",
+                     "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart"]
+        pil = _pillow()
+        if pil:
+            try:
+                Image = pil[0]
+                poster = Image.open(io.BytesIO(raw))
+                poster.load()
+                poster = poster.convert("RGB")
+                info = video_info(item)
+                cmd = [ff, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                       "-s", f"{VW}x{VH}", "-r", str(VFPS), "-i", "-", *audio_in, "-t", str(sec),
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                       *audio_out, out]
+                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                try:
+                    render_video_frames(info, poster, p.stdin.write)
+                finally:
+                    p.stdin.close()
+                err = p.stderr.read().decode(errors="replace")
+                if p.wait(timeout=180) or not os.path.exists(out):
+                    raise RuntimeError("ffmpeg: " + err[-200:])
+                log(f"TikTok: ролик оформлен — «{info['hook']}» / {info['label']} / афиша {poster.size[0]}×{poster.size[1]}")
+                with open(out, "rb") as f:
+                    return f.read(), music
+            except Exception as e:
+                log(f"TikTok: оформленный ролик не получился ({str(e)[:200]}) — делаю простой")
         cmd = [ff, "-y", "-loglevel", "error", "-loop", "1", "-i", src, *audio_in, "-t", str(sec),
                "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,"
                       "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x111111,setsar=1,fps=30,format=yuv420p",
@@ -2515,7 +2818,7 @@ def buf_post(org, channel, item):
         title, desc = tiktok_caption(item)
     if BUFFER_VIDEO and not item.get("photo"):
         try:
-            made = poster_video(item["img"], pick_music(item))
+            made = poster_video(item, pick_music(item))
         except Exception as e:
             log(f"TikTok: видео из афиши {item['mid']} не получилось: {str(e)[:200]}")
             made = None
@@ -2937,6 +3240,20 @@ def main():
                 log(f"Buffer: всё в порядке, в очереди TikTok {len(st['tiktok'].get('queue', []))}")
             except Exception as e:
                 log("Buffer: ошибка:", str(e)[:300])
+    elif MODE == "video-test":                  # пробные ролики для TikTok в docs/tt/preview-*.mp4, без публикации
+        q = st.get("tiktok", {}).get("queue", [])
+        for item in q[:2]:
+            try:
+                made = poster_video(item, pick_music(item))
+                if made:
+                    os.makedirs(os.path.join("docs", "tt"), exist_ok=True)
+                    with open(os.path.join("docs", "tt", f"preview-{item['mid']}.mp4"), "wb") as f:
+                        f.write(made[0])
+                    log(f"Пробный ролик {item['mid']}: {len(made[0]) // 1024} КБ, музыка {made[1]}")
+                else:
+                    log("Пробный ролик: нет ffmpeg")
+            except Exception as e:
+                log(f"Пробный ролик {item.get('mid')}: ошибка {str(e)[:300]}")
     elif MODE == "tiktok":                      # только очередь TikTok, без поиска событий
         run_tiktok(st)
     else:
