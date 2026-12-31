@@ -2571,6 +2571,10 @@ def _no_korean(s):
     s = re.sub(r"[\u2E80-\u9FFF\uFF00-\uFFEF]", "", _KO.sub("", s))      # таких букв в шрифте нет — были бы квадратики
     s = re.sub(r"\(\s*\)|\[\s*\]|«\s*»", "", s)
     s = re.sub(r"\s+([,;])", r"\1", s)
+    m = re.fullmatch(r"(.+?)\s*\(([^()]+)\)\s*", s)                       # «KSPO DOME (KSPO DOME)» — повтор не нужен
+    flat = lambda x: re.sub(r"\W+", "", x).lower()
+    if m and flat(m.group(2)) in flat(m.group(1)):
+        s = m.group(1)
     return re.sub(r"\s{2,}", " ", s).strip(" ,;:–-")
 
 
@@ -2588,8 +2592,12 @@ def _city_in(city):
 
 
 def item_genre(item):
-    low = f"{item.get('title', '')} {item.get('text') or item.get('desc') or ''}".lower()
-    return next((name for key, name in V_GENRES if key in low), "Событие")
+    find = lambda s: next((name for key, name in V_GENRES if key in s), "")
+    title, text = (item.get("title") or "").lower(), (item.get("text") or item.get("desc") or "").lower()
+    genre = find(title)                       # название точнее хэштегов: концерт с тегом #фестиваль — это концерт
+    if genre == "Концерт" and "классик" in text:
+        genre = "Классический концерт"
+    return genre or find(text) or "Событие"
 
 
 def video_info(item):
