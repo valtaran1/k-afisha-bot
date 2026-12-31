@@ -1843,7 +1843,8 @@ def run_events(st):
                       "posted": now_kst().isoformat(timespec="seconds")})
         except Exception as e:
             log("  сайт: событие не сохранено:", str(e)[:200])
-        tiktok_enqueue(st, mid, title, sent_text, img_url or "", str(data.get("city_ru", "")).strip())
+        tiktok_enqueue(st, mid, title, sent_text, img_url or "", str(data.get("city_ru", "")).strip(),
+                       hot=is_hot, score=it.get("score", 0), end=end_date)
         save_state(st)
         log("  ✅ опубликовано" + (" (🔥 популярное)" if is_hot else ""))
     log(f"Готово: опубликовано {posted + hot} (популярных {hot}), проверено ИИ {checked}")
@@ -2314,9 +2315,11 @@ TIKTOK_API = "https://open.tiktokapis.com/v2/"
 # публиковать не может, а аудит TikTok не даёт приложениям «только для своего аккаунта».
 BUFFER_API_KEY = os.environ.get("BUFFER_API_KEY", "").strip()
 BUFFER_API = "https://api.buffer.com"
-BUFFER_GAP_MIN = 90          # не чаще одного поста в TikTok раз в полтора часа
-BUFFER_DAY_MAX = 8           # и не больше 8 в сутки (лимит TikTok ~15) — чтобы не выглядеть спамом
-BUFFER_QUIET = (1, 8)        # ночью по Корее (01:00–08:00) не публикуем
+# Почему так редко: 19–31.12.2026 при 8 роликах в день после 6-го TikTok почти переставал их показывать (0–2 просмотра),
+# а в дни с 1–4 роликами каждый набирал 162–682. Buffer тоже советует 1–3 в день.
+BUFFER_GAP_MIN = 235         # примерно раз в 4 часа (≈11:00, 15:00, 19:00)
+BUFFER_DAY_MAX = 3           # не больше 3 за календарный день по Корее
+BUFFER_QUIET = (0, 11)       # с полуночи до 11:00 по Корее не публикуем
 # Афиша уходит в TikTok видеороликом (8 секунд: афиша целиком, без изменений, на тёмном фоне 9:16).
 # Почему не фото: с 19.12.2026 у Buffer сбой «TikTok photo posts failing to publish», видео не затронуто.
 # Если ffmpeg нет (запуск с компьютера) — отправляем фото, как раньше.
@@ -2481,8 +2484,11 @@ def music_credit(name):
 # «Билеты — в Telegram». Афиша — целиком и без изменений, текст только вокруг неё.
 # Всё важное — в «безопасной зоне», которую TikTok не закрывает своими кнопками и подписью.
 VW, VH, VFPS = 1080, 1920, 30
-V_BG, V_ACCENT, V_ACCENT_TEXT = (30, 26, 70), (239, 159, 39), (65, 36, 2)
-V_WHITE, V_SOFT = (255, 255, 255), (206, 203, 246)
+# три варианта, чередуются: фон, акцент, текст на акценте, мягкий текст
+V_STYLES = [((30, 26, 70), (239, 159, 39), (65, 36, 2), (206, 203, 246)),
+            ((10, 58, 52), (255, 138, 101), (70, 20, 5), (190, 228, 218)),
+            ((74, 20, 48), (255, 205, 86), (70, 45, 0), (246, 205, 222))]
+V_WHITE = (255, 255, 255)
 V_TOP, V_BOTTOM, V_SIDE = 230, 1480, 80        # безопасная зона кадра
 V_HOOK_SEC, V_FADE_SEC = 2.2, 0.3
 V_MAX_UPSCALE = 2.5                             # маленькую афишу не растягиваем сильнее — иначе «мыло»
@@ -2561,8 +2567,10 @@ def _no_korean(s):
     prev = None
     while prev != s:
         prev, s = s, re.sub(r"\s*\([^()]*[\uAC00-\uD7A3][^()]*\)", "", s)
-    s = _KO.sub("", s)
-    s = re.sub(r"\(\s*\)|\[\s*\]", "", s)
+    s = re.sub(r"[\u3008\u300A\u300C\u300E]", "«", re.sub(r"[\u3009\u300B\u300D\u300F]", "»", s))
+    s = re.sub(r"[\u2E80-\u9FFF\uFF00-\uFFEF]", "", _KO.sub("", s))      # таких букв в шрифте нет — были бы квадратики
+    s = re.sub(r"\(\s*\)|\[\s*\]|«\s*»", "", s)
+    s = re.sub(r"\s+([,;])", r"\1", s)
     return re.sub(r"\s{2,}", " ", s).strip(" ,;:–-")
 
 
@@ -2579,23 +2587,33 @@ def _city_in(city):
     return "в " + c + "е"
 
 
+def item_genre(item):
+    low = f"{item.get('title', '')} {item.get('text') or item.get('desc') or ''}".lower()
+    return next((name for key, name in V_GENRES if key in low), "Событие")
+
+
 def video_info(item):
     """Текст для кадров ролика — из поста Telegram (строки 📅 🕐 📍 💰)."""
     raw = item.get("text") or item.get("desc") or ""
     lines = [l.strip() for l in strip_tags(raw.replace("\n", "<br>")).splitlines() if l.strip()]
     fact = lambda e: _clean_line(next((l for l in lines if l.startswith(e)), ""))
     title = _no_korean(_clean_line(strip_tags(item.get("title") or (lines[0] if lines else ""))))
-    date = re.sub(r",?\s*20\d\d( года| г\.?)?", "", fact("📅")).strip(" ,")
-    tm = fact("🕐")
+    date = _no_korean(re.sub(r",?\s*20\d\d( года| г\.?)?", "", fact("📅")))
+    tm = _no_korean(fact("🕐"))
     when = date + (f" · {tm}" if tm and len(tm) <= 22 else "")
     place = _no_korean(fact("📍"))
-    price = re.sub(r"\s*\(.*$", "", fact("💰")).strip(" ,;")
-    low = f"{title} {raw}".lower()
-    genre = next((name for key, name in V_GENRES if key in low), "Событие")
+    price = _no_korean(re.sub(r"\s*\(.*$", "", fact("💰")))
+    genre = item_genre(item)
     city = (item.get("city") or "").strip()
     one_day = re.fullmatch(r"\d{1,2} [а-яё]+", date)
-    hook = f"Куда сходить {_city_in(city)}" + (f" {date}" if one_day else "") + "?"
-    return {"hook": hook, "label": f"{genre} · {city}" if city else genre, "title": title,
+    style = int(item.get("style", item.get("mid") or 0)) % len(V_STYLES)
+    day, label = (f" {date}" if one_day else ""), (f"{genre} · {city}" if city else genre)
+    hook, sub = f"Куда сходить {_city_in(city)}{day}?", label
+    if style == 1:
+        hook, sub = f"{genre} {_city_in(city)}{day}", title
+    elif style == 2:
+        hook = f"Планы на {date}?" if one_day else f"Что посмотреть {_city_in(city)}?"
+    return {"hook": hook, "sub": sub, "style": style, "label": label, "title": title,
             "when": when, "place": place[:90], "price": price if len(price) <= 40 else ""}
 
 
@@ -2657,17 +2675,36 @@ def render_video_frames(info, poster, write):
     """Рисует кадры ролика (RGB 1080×1920) и отдаёт их в write(bytes)."""
     Image, ImageDraw, _ = _pil
     maxw = VW - 2 * V_SIDE
+    V_BG, V_ACCENT, V_ACCENT_TEXT, V_SOFT = V_STYLES[info["style"]]
 
-    # кадр 1: вопрос-заставка
+    def framed_poster(max_h):                 # афиша целиком в белой рамке
+        pw, ph = poster.size
+        scale = min(860 / pw, max(max_h, 300) / ph, V_MAX_UPSCALE)
+        pw2, ph2 = max(1, int(pw * scale)), max(1, int(ph * scale))
+        fr = Image.new("RGB", (pw2 + 16, ph2 + 16), V_WHITE)
+        fr.paste(poster.resize((pw2, ph2), Image.LANCZOS), (8, 8))
+        return fr
+
+    # кадр 1: заставка. Она же обложка в профиле, поэтому видна сразу, без появления из темноты
     hook = Image.new("RGB", (VW, VH), V_BG)
     d = ImageDraw.Draw(hook)
     _pill(d, VW / 2, V_TOP + 40, "К-Афиша · события в Корее", _font(600, 40), V_ACCENT, V_ACCENT_TEXT)
-    hf, hl = _fit(d, info["hook"], 800, (112, 100, 90, 80, 72), maxw, 4)
-    lf, ll = _fit(d, info["label"], 500, (54, 48, 42), maxw, 2)
-    total = len(hl) * (hf.size + 14) + 50 + len(ll) * (lf.size + 10)
-    y = (V_TOP + V_BOTTOM) / 2 - total / 2
-    y = _text_block(d, y, hl, hf, V_WHITE, gap=14) + 50
-    _text_block(d, y, ll, lf, V_SOFT)
+    with_poster = info["style"] != 0          # варианты 2 и 3 показывают афишу уже на заставке
+    hf, hl = _fit(d, info["hook"], 800, (96, 88, 80, 72) if with_poster else (112, 100, 90, 80, 72), maxw,
+                  3 if with_poster else 4)
+    lf, ll = _fit(d, info["sub"], 500, (46, 42, 38) if with_poster else (54, 48, 42), maxw, 2)
+    gap = 24 if with_poster else 50
+    total = len(hl) * (hf.size + 14) + gap + len(ll) * (lf.size + 10)
+    head = V_TOP + 40 + 72 + 40               # ниже плашки «К-Афиша»
+    small = framed_poster(V_BOTTOM - head - total - 56) if with_poster else None
+    if small:
+        y = head + max(0, (V_BOTTOM - head - total - 40 - small.size[1]) // 2)
+    else:
+        y = (V_TOP + V_BOTTOM) / 2 - total / 2
+    y = _text_block(d, y, hl, hf, V_WHITE, gap=14) + gap
+    y = _text_block(d, y, ll, lf, V_SOFT)
+    if small:
+        hook.paste(small, ((VW - small.size[0]) // 2, int(y + 40)))
 
     # кадр 2: афиша и подписи
     base = Image.new("RGB", (VW, VH), V_BG)
@@ -2684,11 +2721,7 @@ def render_video_frames(info, poster, write):
     blocks.append((cf, ["Билеты — в Telegram @k_afiisha"], V_ACCENT, 0))
     text_h = _layer_size(d, blocks) + 30
     room_h = V_BOTTOM - text_h - top - 40
-    pw, ph = poster.size
-    scale = min(860 / pw, max(room_h, 300) / ph, V_MAX_UPSCALE)
-    pw2, ph2 = max(1, int(pw * scale)), max(1, int(ph * scale))
-    framed = Image.new("RGB", (pw2 + 16, ph2 + 16), V_WHITE)
-    framed.paste(poster.resize((pw2, ph2), Image.LANCZOS), (8, 8))
+    framed = framed_poster(room_h)
     py = top + max(0, (V_BOTTOM - top - framed.size[1] - 40 - text_h) // 2)   # афиша и подписи — по центру
     pcx, pcy = VW / 2, py + framed.size[1] / 2
     text_layer = Image.new("RGBA", (VW, VH), (0, 0, 0, 0))
@@ -2709,10 +2742,9 @@ def render_video_frames(info, poster, write):
     n_total = VFPS * BUFFER_VIDEO_SEC
     n_hook, n_fade = int(VFPS * V_HOOK_SEC), int(VFPS * V_FADE_SEC)
     n_anim = int(VFPS * 1.6)
-    bg = Image.new("RGB", (VW, VH), V_BG)
     for i in range(n_total):
         if i < n_hook:
-            fr = Image.blend(bg, hook, min(1, (i + 1) / 8))
+            fr = hook
         elif i < n_hook + n_fade:
             fr = Image.blend(hook, poster_frame(0), (i - n_hook + 1) / n_fade)
         else:
@@ -2908,6 +2940,13 @@ def buf_check(st, q, now):
                              "at": now.isoformat(timespec="seconds"), "redo": x.get("redo", 0) + 1})
 
 
+def pick_tiktok(q, last_genre, now):
+    """Из накопившихся афиш — самая интересная: повтор невышедшего, потом популярное, потом жанр,
+    отличный от прошлого ролика, потом оценка бота и свежесть."""
+    return max(q, key=lambda x: (bool(x.get("redo")), bool(x.get("hot")), item_genre(x) != last_genre,
+                                 float(x.get("score") or 0), str(x.get("at", ""))))
+
+
 def run_buffer(st, q, now):
     t = st["tiktok"]
     if BUFFER_QUIET[0] <= now.hour < BUFFER_QUIET[1]:
@@ -2920,10 +2959,11 @@ def run_buffer(st, q, now):
     last = max((parse_dt(x["at"]) for x in sent if parse_dt(x.get("at"))), default=None)
     if last and now - last < timedelta(minutes=BUFFER_GAP_MIN):
         return
-    if sum(1 for x in sent if (parse_dt(x.get("at")) or now) > now - timedelta(hours=24)) >= BUFFER_DAY_MAX:
-        log(f"TikTok: за сутки уже {BUFFER_DAY_MAX} постов, в очереди {len(q)}")
+    if sum(1 for x in sent if str(x.get("at", ""))[:10] == now.date().isoformat()) >= BUFFER_DAY_MAX:
+        log(f"TikTok: сегодня уже {BUFFER_DAY_MAX} поста, в очереди {len(q)}")
         return
-    item = q[0]
+    item = pick_tiktok(q, sent[-1].get("genre") if sent else None, now)
+    item["style"] = (int(sent[-1].get("style", -1)) + 1) % len(V_STYLES) if sent else 0
     try:
         org, channel = buf_channel(st)
         title, pid = buf_post(org, channel, item)
@@ -2945,7 +2985,8 @@ def run_buffer(st, q, now):
         return
     q.remove(item)
     t.setdefault("sent", []).append({"mid": item["mid"], "at": now.isoformat(timespec="seconds"),
-                                     "mode": "buffer", "id": pid, "redo": item.get("redo", 0)})
+                                     "mode": "buffer", "id": pid, "redo": item.get("redo", 0),
+                                     "genre": item_genre(item), "style": item["style"]})
     del t["sent"][:-300]
     t["warned"] = False
     log(f"TikTok (Buffer): отправлено в Buffer — пост {item['mid']} «{title[:50]}», в очереди ещё {len(q)}")
@@ -3073,14 +3114,14 @@ def tt_warn_owner(st, text):
         log("TikTok: владельцу не сообщить:", str(e)[:150])
 
 
-def tiktok_enqueue(st, mid, title, text, img, city):
+def tiktok_enqueue(st, mid, title, text, img, city, hot=False, score=0, end=""):
     if not tiktok_on() or not mid or not img:
         return
     q = st.setdefault("tiktok", {}).setdefault("queue", [])
     if any(x["mid"] == mid for x in q):
         return
     q.append({"mid": mid, "title": title, "text": text, "img": img, "city": city,
-              "at": now_kst().isoformat(timespec="seconds")})
+              "hot": bool(hot), "score": round(float(score or 0), 1), "end": end, "at": now_kst().isoformat(timespec="seconds")})
 
 
 def tiktok_caption(item):
@@ -3124,7 +3165,9 @@ def run_tiktok(st):
     now = now_kst()
     cutoff = now - timedelta(days=TIKTOK_QUEUE_DAYS)
     before = len(q)
-    q[:] = [x for x in q if (parse_dt(x.get("at")) or now) >= cutoff and x.get("tries", 0) < 3]
+    today = now.date().isoformat()
+    q[:] = [x for x in q if (parse_dt(x.get("at")) or now) >= cutoff and x.get("tries", 0) < 3
+            and not (re.fullmatch(r"\d{4}-\d{2}-\d{2}", x.get("end") or "") and x["end"] < today)]   # уже прошло
     if len(q) < before:
         log(f"TikTok: из очереди убрано устаревших: {before - len(q)}")
     if BUFFER_API_KEY:
@@ -3244,8 +3287,9 @@ def main():
             except Exception as e:
                 log("Buffer: ошибка:", str(e)[:300])
     elif MODE == "video-test":                  # пробные ролики для TikTok в docs/tt/preview-*.mp4, без публикации
-        q = st.get("tiktok", {}).get("queue", [])
-        for item in q[:2]:
+        q = [dict(x) for x in st.get("tiktok", {}).get("queue", [])] or [e for e in site_load() if e.get("img")][-3:]
+        for n, item in enumerate(q[-3:]):                # по одному на каждый вариант оформления
+            item["style"] = n
             try:
                 made = poster_video(item, pick_music(item))
                 if made:
